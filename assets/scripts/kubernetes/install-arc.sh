@@ -197,6 +197,8 @@ done
 # dind 는 기본값으로 작업 컨테이너를 파드 밖(노드의 /docker cgroup)에 만들어 자원 상한이 걸리지 않으므로,
 # --cgroup-parent 로 이 파드의 cgroup 아래에 만들게 합니다.
 # Docker Hub 이미지는 --registry-mirror 로 위에서 설치한 클러스터 안 캐시를 거쳐 받습니다.
+# 파드 네트워크(예: flannel VXLAN)의 MTU 는 1500 보다 작은데 dind 의 docker 네트워크는 기본 1500 이라, 작업 컨테이너(container: 잡)·
+# docker run·docker build 안의 https 연결이 멈춥니다. 파드 eth0 의 MTU 를 기본 bridge(--mtu)와 새로 만드는 네트워크(--default-network-opt)에 넘깁니다.
 cat > "$TEMPLATE_VALUES" <<'VALUES'
 template:
   spec:
@@ -214,8 +216,10 @@ template:
           - |
             pod_cgroup=$(dirname "$(sed -n 's/^0:://p' /proc/self/cgroup)")
             case "$pod_cgroup" in /?*) set -- --cgroup-parent="$pod_cgroup/docker" ;; esac
+            mtu=$(cat /sys/class/net/eth0/mtu 2>/dev/null || echo 1500)
             exec dockerd-entrypoint.sh dockerd --host=unix:///var/run/docker.sock --group="$DOCKER_GROUP_GID" \
-              --registry-mirror=http://__CACHE_ADDR__ --insecure-registry=__CACHE_ADDR__ "$@"
+              --registry-mirror=http://__CACHE_ADDR__ --insecure-registry=__CACHE_ADDR__ \
+              --mtu="$mtu" --default-network-opt=bridge=com.docker.network.driver.mtu="$mtu" "$@"
         env:
           - name: DOCKER_GROUP_GID
             value: "123"
@@ -286,7 +290,7 @@ for runner in "${RUNNERS[@]}"; do
   applied=$(kubectl get autoscalingrunnerset "$name" -n "$RUNNER_NS" -o jsonpath='{.spec.template.spec.resources.limits.cpu}')
   [ -n "$applied" ] || die "$name 에 자원 설정이 적용되지 않았습니다. 쿠버네티스 1.34 이상인지 확인합니다."
   dind_args=$(kubectl get autoscalingrunnerset "$name" -n "$RUNNER_NS" -o jsonpath='{.spec.template.spec.initContainers[*].args}')
-  [[ "$dind_args" == *cgroup-parent* && "$dind_args" == *registry-mirror* ]] \
+  [[ "$dind_args" == *cgroup-parent* && "$dind_args" == *registry-mirror* && "$dind_args" == *--mtu=* ]] \
     || die "$name 의 Docker 데몬 설정이 적용되지 않았습니다."
   applied=$(kubectl get autoscalingrunnerset "$name" -n "$RUNNER_NS" -o jsonpath='{.spec.template.spec.priorityClassName}')
   [ "$applied" = "$priority" ] || die "$name 의 우선순위 등급이 $priority 가 아니라 '$applied' 입니다."
