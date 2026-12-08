@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # 쿠버네티스 클러스터에 Actions Runner Controller(ARC)를 Helm 으로 설치하고 GitHub Actions self-hosted runner 를 등록합니다.
-# 러너가 쓰는 Docker Hub 이미지를 캐시하는 레지스트리도 함께 설치합니다.
+# 러너가 쓰는 Docker Hub·quay.io 이미지를 캐시하는 레지스트리도 함께 설치합니다.
 # kubectl 로 클러스터에 접근할 수 있는 곳(예: control plane)에서 실행합니다: bash install-arc.sh [GITHUB_CONFIG_URL]
 #   개인 계정: https://github.com/[OWNER]/[REPO]
 #   조직 계정: https://github.com/[ORG]
@@ -31,7 +31,7 @@ declare -A RUNNER_PRIORITY_CLASSES=(
 declare -A RUNNER_NODE_SELECTORS=(
   [arc-linux-high]=eu4ng.com/pve=pve01
 )
-# Docker Hub 이미지 캐시: 보존 기간과 최대 용량입니다.
+# 이미지 캐시(Docker Hub·quay.io 각각): 보존 기간과 캐시마다의 최대 용량입니다.
 CACHE_TTL=720h    # 받은 시점부터 이 시간이 지나면 삭제되고 다음에 필요할 때 다시 받습니다 (30일). 사용 여부와는 관계없습니다. 0 이면 만료가 없어 용량 한도에 닿을 때까지 쌓입니다.
 CACHE_SIZE=20Gi   # 넘으면 캐시 파드가 퇴출되어 새로 만들어지며 캐시 전체가 초기화됩니다. worker 노드의 디스크를 러너와 나눠 씁니다.
 # --------------------------------------
@@ -42,6 +42,8 @@ CONTROLLER_NS=arc-systems
 TOKEN_SECRET=arc-github-token
 CACHE_NAME=docker-hub-cache
 CACHE_ADDR=$CACHE_NAME.$CONTROLLER_NS.svc:5000
+QUAY_CACHE_NAME=quay-cache
+QUAY_CACHE_ADDR=$QUAY_CACHE_NAME.$CONTROLLER_NS.svc:5000
 
 log() { echo -e "\n\033[1;32m==>\033[0m $*"; }
 die() { echo -e "\033[1;31m[오류]\033[0m $*" >&2; exit 1; }
@@ -107,26 +109,30 @@ helm upgrade --install arc "$CHART_BASE/gha-runner-scale-set-controller" \
   --version "$ARC_VERSION" \
   --wait --timeout 5m
 
-# ---------- 5. Docker Hub 캐시 ----------
-# 러너 파드는 작업마다 새로 만들어져 Docker 이미지를 매번 내려받으므로, 클러스터 안에 Docker Hub 이미지를 캐시하는 레지스트리를 둡니다.
-# 처음 한 번만 인터넷에서 받고 이후에는 이 캐시에서 받습니다. Docker Hub 이미지만 대상이며, 캐시는 파드의 emptyDir 에 쌓입니다.
+# ---------- 5. 이미지 캐시 ----------
+# 러너 파드는 작업마다 새로 만들어져 Docker 이미지를 매번 내려받으므로, 클러스터 안에 이미지를 캐시하는 레지스트리를 둡니다.
+# 처음 한 번만 인터넷에서 받고 이후에는 이 캐시에서 받습니다. 캐시는 파드의 emptyDir 에 쌓입니다.
 # 받은 지 CACHE_TTL 이 지난 이미지 층은 삭제되어 다음에 필요할 때 다시 받고, CACHE_SIZE 를 넘으면 캐시 파드가 퇴출되어 새로 만들어지며 캐시 전체가 초기화됩니다.
-log "Docker Hub 캐시 설치"
-kubectl apply -f - <<CACHE
+# Docker Hub 캐시는 dind 의 --registry-mirror 로 자동으로 거칩니다. quay.io 캐시는 미러 설정이 Docker Hub 에만 적용되므로,
+# 워크플로우에서 이미지 이름을 quay.io/pypa/manylinux_2_28_x86_64 대신 quay-cache.arc-systems.svc:5000/pypa/manylinux_2_28_x86_64 처럼 씁니다.
+install_cache() {
+  local cache_name=$1 remote_url=$2
+  log "이미지 캐시 설치 ($cache_name: $remote_url)"
+  kubectl apply -f - <<CACHE
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: $CACHE_NAME
+  name: $cache_name
   namespace: $CONTROLLER_NS
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: $CACHE_NAME
+      app: $cache_name
   template:
     metadata:
       labels:
-        app: $CACHE_NAME
+        app: $cache_name
     spec:
       containers:
         - name: registry
@@ -135,7 +141,7 @@ spec:
             - containerPort: 5000
           env:
             - name: REGISTRY_PROXY_REMOTEURL
-              value: https://registry-1.docker.io
+              value: $remote_url
             - name: REGISTRY_STORAGE_DELETE_ENABLED
               value: "true"
             - name: REGISTRY_PROXY_TTL
@@ -161,15 +167,18 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: $CACHE_NAME
+  name: $cache_name
   namespace: $CONTROLLER_NS
 spec:
   selector:
-    app: $CACHE_NAME
+    app: $cache_name
   ports:
     - port: 5000
 CACHE
-kubectl rollout status deployment/"$CACHE_NAME" --namespace "$CONTROLLER_NS" --timeout=2m
+  kubectl rollout status deployment/"$cache_name" --namespace "$CONTROLLER_NS" --timeout=2m
+}
+install_cache "$CACHE_NAME" https://registry-1.docker.io
+install_cache "$QUAY_CACHE_NAME" https://quay.io
 
 # ---------- 6. 토큰 Secret ----------
 # 토큰을 Helm 값으로 넘기지 않고 Secret 으로 분리합니다. 다시 실행하면 새 토큰으로 교체됩니다.
@@ -196,7 +205,7 @@ done
 # 차트의 containerMode.type=dind 가 만드는 파드 템플릿과 같으며, dind 의 실행 부분만 다릅니다.
 # dind 는 기본값으로 작업 컨테이너를 파드 밖(노드의 /docker cgroup)에 만들어 자원 상한이 걸리지 않으므로,
 # --cgroup-parent 로 이 파드의 cgroup 아래에 만들게 합니다.
-# Docker Hub 이미지는 --registry-mirror 로 위에서 설치한 클러스터 안 캐시를 거쳐 받습니다.
+# Docker Hub 이미지는 --registry-mirror 로 위에서 설치한 클러스터 안 캐시를 거쳐 받습니다. quay.io 캐시는 이름으로 직접 받으므로 http 접속만 허용합니다.
 # 파드 네트워크(예: flannel VXLAN)의 MTU 는 1500 보다 작은데 dind 의 docker 네트워크는 기본 1500 이라, 작업 컨테이너(container: 잡)·
 # docker run·docker build 안의 https 연결이 멈춥니다. 파드 eth0 의 MTU 를 기본 bridge(--mtu)와 새로 만드는 네트워크(--default-network-opt)에 넘깁니다.
 cat > "$TEMPLATE_VALUES" <<'VALUES'
@@ -218,7 +227,7 @@ template:
             case "$pod_cgroup" in /?*) set -- --cgroup-parent="$pod_cgroup/docker" ;; esac
             mtu=$(cat /sys/class/net/eth0/mtu 2>/dev/null || echo 1500)
             exec dockerd-entrypoint.sh dockerd --host=unix:///var/run/docker.sock --group="$DOCKER_GROUP_GID" \
-              --registry-mirror=http://__CACHE_ADDR__ --insecure-registry=__CACHE_ADDR__ \
+              --registry-mirror=http://__CACHE_ADDR__ --insecure-registry=__CACHE_ADDR__ --insecure-registry=__QUAY_CACHE_ADDR__ \
               --mtu="$mtu" --default-network-opt=bridge=com.docker.network.driver.mtu="$mtu" "$@"
         env:
           - name: DOCKER_GROUP_GID
@@ -261,7 +270,7 @@ template:
       - name: dind-externals
         emptyDir: {}
 VALUES
-sed -i "s|__CACHE_ADDR__|$CACHE_ADDR|g" "$TEMPLATE_VALUES"
+sed -i -e "s|__CACHE_ADDR__|$CACHE_ADDR|g" -e "s|__QUAY_CACHE_ADDR__|$QUAY_CACHE_ADDR|g" "$TEMPLATE_VALUES"
 
 # 자원은 파드 단위(쿠버네티스 1.34 이상)로 지정해 러너, Docker 데몬, 작업 컨테이너가 한 예산을 같이 씁니다.
 for runner in "${RUNNERS[@]}"; do
@@ -290,7 +299,7 @@ for runner in "${RUNNERS[@]}"; do
   applied=$(kubectl get autoscalingrunnerset "$name" -n "$RUNNER_NS" -o jsonpath='{.spec.template.spec.resources.limits.cpu}')
   [ -n "$applied" ] || die "$name 에 자원 설정이 적용되지 않았습니다. 쿠버네티스 1.34 이상인지 확인합니다."
   dind_args=$(kubectl get autoscalingrunnerset "$name" -n "$RUNNER_NS" -o jsonpath='{.spec.template.spec.initContainers[*].args}')
-  [[ "$dind_args" == *cgroup-parent* && "$dind_args" == *registry-mirror* && "$dind_args" == *--mtu=* ]] \
+  [[ "$dind_args" == *cgroup-parent* && "$dind_args" == *registry-mirror* && "$dind_args" == *--mtu=* && "$dind_args" == *"$QUAY_CACHE_ADDR"* ]] \
     || die "$name 의 Docker 데몬 설정이 적용되지 않았습니다."
   applied=$(kubectl get autoscalingrunnerset "$name" -n "$RUNNER_NS" -o jsonpath='{.spec.template.spec.priorityClassName}')
   [ "$applied" = "$priority" ] || die "$name 의 우선순위 등급이 $priority 가 아니라 '$applied' 입니다."
